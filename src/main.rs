@@ -7,7 +7,8 @@ use clap::{Args, Parser, Subcommand};
 use gpt::{PartitionSource, PartitionSpec};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// adbd listens on vsock:<port> as well as tcp:<port> whenever
 /// `service.adb.tcp.port` is set (Cuttlefish sets 5555), so the host forwards
@@ -120,6 +121,12 @@ struct RunArgs {
     /// Override path to static aarch64-musl `aosp14-shim` binary
     #[arg(long)]
     shim_bin: Option<PathBuf>,
+    /// Guest network backend: `user` (gvproxy userspace, VPN-safe), `vmnet` (Apple NAT), or `none`
+    #[arg(long, default_value = "user", value_parser = ["user", "vmnet", "none"])]
+    net: String,
+    /// Override path to `gvproxy` binary (used by `--net user`)
+    #[arg(long)]
+    gvproxy_bin: Option<PathBuf>,
 }
 
 fn has_vz_entitlement() -> Option<bool> {
@@ -197,6 +204,84 @@ fn prepare_secure_env_share(images_dir: &Path, workdir: &Path, wipe_tpm: bool) -
 "#;
     fs::write(share_dir.join("cuttlefish_config.json"), cf_cfg)?;
     Ok(true)
+}
+
+fn find_gvproxy_binary(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    let mut candidates = vec![PathBuf::from("./tools/gvproxy")];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(root) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+            candidates.push(root.join("tools/gvproxy"));
+        }
+    }
+    if let Some(p) = which("gvproxy") {
+        candidates.push(p);
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+struct GvproxyGuard {
+    child: Child,
+    peer_sock: PathBuf,
+    local_sock: PathBuf,
+}
+
+impl Drop for GvproxyGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_file(&self.peer_sock);
+        let _ = fs::remove_file(&self.local_sock);
+    }
+}
+
+fn start_gvproxy(bin: &Path, workdir: &Path) -> Result<GvproxyGuard> {
+    fs::create_dir_all(workdir)?;
+    let pid = std::process::id();
+    let peer_sock = PathBuf::from(format!("/tmp/aosp14-gvproxy-{pid}.sock"));
+    let local_sock = PathBuf::from(format!("/tmp/aosp14-vznet-{pid}.sock"));
+    let _ = fs::remove_file(&peer_sock);
+    let _ = fs::remove_file(&local_sock);
+
+    let log_path = workdir.join("gvproxy.log");
+    let log_file = fs::File::create(&log_path)
+        .with_context(|| format!("creating {}", log_path.display()))?;
+    let log_err = log_file.try_clone()?;
+
+    let listen_arg = format!("unixgram://{}", peer_sock.display());
+    let mut child = Command::new(bin)
+        .args(["-listen-vfkit", &listen_arg, "-ssh-port", "-1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err))
+        .spawn()
+        .with_context(|| format!("spawning {}", bin.display()))?;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if peer_sock.exists() {
+            return Ok(GvproxyGuard { child, peer_sock, local_sock });
+        }
+        if let Some(status) = child.try_wait()? {
+            let log_tail = fs::read_to_string(&log_path).unwrap_or_default();
+            let _ = fs::remove_file(&peer_sock);
+            bail!(
+                "gvproxy exited early ({status}); log ({}):\n{}",
+                log_path.display(),
+                log_tail.trim()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_file(&peer_sock);
+    bail!("timed out waiting for gvproxy socket {}", peer_sock.display());
 }
 
 fn find_shim_binary(explicit: Option<&Path>) -> Option<PathBuf> {
@@ -429,6 +514,12 @@ fn cmd_doctor(workdir: &Path, images_dir: &Path) -> Result<()> {
         "adb: {}",
         which("adb").map(|p| p.display().to_string()).unwrap_or_else(|| "not found".into())
     );
+    println!(
+        "gvproxy (userspace net): {}",
+        find_gvproxy_binary(None)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "not found (use --net vmnet or --net none)".into())
+    );
 
     if problems.is_empty() {
         println!("\nAll set: ./run.sh (or aosp14-runner run)");
@@ -616,9 +707,35 @@ fn cmd_run(a: RunArgs) -> Result<()> {
         cmdline.push(extra.clone());
     }
 
+    let _gvproxy_guard: Option<GvproxyGuard>;
+    let net = match a.net.as_str() {
+        "user" => {
+            let bin = find_gvproxy_binary(a.gvproxy_bin.as_deref()).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "gvproxy not found (checked ./tools/gvproxy and PATH). \
+                     Install gvproxy or pass `--net vmnet` / `--net none`"
+                )
+            })?;
+            let guard = start_gvproxy(&bin, &a.workdir)?;
+            let peer_sock = guard.peer_sock.clone();
+            let local_sock = guard.local_sock.clone();
+            _gvproxy_guard = Some(guard);
+            vz::NetBackend::User { peer_sock, local_sock }
+        }
+        "vmnet" => {
+            _gvproxy_guard = None;
+            vz::NetBackend::VmnetNat
+        }
+        "none" => {
+            _gvproxy_guard = None;
+            vz::NetBackend::None
+        }
+        other => bail!("unsupported --net mode: {other}"),
+    };
+
     println!(
-        "[run] Booting AOSP 14 VM (CPUs={}, RAM={}MiB, {}x{} @ {}dpi, hwc={}, audio={})",
-        a.cpus, a.memory_mb, a.width, a.height, a.density, a.hwcomposer, !a.no_audio
+        "[run] Booting AOSP 14 VM (CPUs={}, RAM={}MiB, {}x{} @ {}dpi, hwc={}, net={}, audio={})",
+        a.cpus, a.memory_mb, a.width, a.height, a.density, a.hwcomposer, a.net, !a.no_audio
     );
     println!(
         "[run] ADB: adb connect 127.0.0.1:{} (forwarded to adbd vsock:{})",
@@ -646,6 +763,7 @@ fn cmd_run(a: RunArgs) -> Result<()> {
         enable_audio: !a.no_audio,
         headless: a.headless,
         serial_stdin: a.headless || a.serial_stdin,
+        net,
     })
 }
 

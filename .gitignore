@@ -1,4 +1,5 @@
 /target/
+/tools/
 /workdir/
 /images/
 /assets/aosp14-shim

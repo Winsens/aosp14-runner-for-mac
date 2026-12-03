@@ -29,6 +29,12 @@ typedef struct {
     bool headless;
     /* Connect stdin to the guest serial console. */
     bool serial_stdin;
+    /* Guest networking: 0 = none, 1 = vmnet NAT (VZNATNetworkDeviceAttachment),
+     * 2 = userspace via a vfkit-compatible unixgram peer (gvproxy). */
+    uint32_t net_mode;
+    /* net_mode 2: gvproxy's listening unixgram socket and our local bind path. */
+    const char *net_peer_sock;
+    const char *net_local_sock;
 } VzVmConfig;
 
 /// Check whether Apple Virtualization.framework is supported on this Mac.

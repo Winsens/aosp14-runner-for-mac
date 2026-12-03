@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 /* Seconds the guest gets to power off by itself before the VM is hard-stopped. */
@@ -35,6 +36,50 @@ static const NSUInteger kLogcatHvc = 2;
 static NSString *ns_from_cstr(const char *s) {
     if (!s || s[0] == '\0') return nil;
     return [NSString stringWithUTF8String:s];
+}
+
+/* gvproxy assigns its static DHCP lease (192.168.127.2) to this MAC. */
+static NSString *const kUserNetMac = @"5a:94:ef:e4:0c:ee";
+
+/* Connect a datagram socket to a vfkit-compatible peer (gvproxy -listen-vfkit).
+ * The peer replies to our bound address, so we must bind a path too, then send
+ * the "VFKT" handshake. Returns the fd, or -1. */
+static int connect_unixgram_peer(const char *peer_path, const char *local_path) {
+    struct sockaddr_un local = {0}, peer = {0};
+    if (strlen(peer_path) >= sizeof(peer.sun_path) || strlen(local_path) >= sizeof(local.sun_path)) {
+        fprintf(stderr, "[vz] net: unix socket path too long\n");
+        return -1;
+    }
+    int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        fprintf(stderr, "[vz] net: socket() failed: %s\n", strerror(errno));
+        return -1;
+    }
+    local.sun_family = AF_UNIX;
+    strlcpy(local.sun_path, local_path, sizeof(local.sun_path));
+    unlink(local_path);
+    if (bind(fd, (struct sockaddr *)&local, sizeof(local)) < 0) {
+        fprintf(stderr, "[vz] net: bind(%s) failed: %s\n", local_path, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    peer.sun_family = AF_UNIX;
+    strlcpy(peer.sun_path, peer_path, sizeof(peer.sun_path));
+    if (connect(fd, (struct sockaddr *)&peer, sizeof(peer)) < 0) {
+        fprintf(stderr, "[vz] net: connect(%s) failed: %s\n", peer_path, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    /* Apple recommends SO_RCVBUF >= 4x SO_SNDBUF for file-handle network devices. */
+    int snd = 1 << 20, rcv = 4 << 20;
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &snd, sizeof(snd));
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
+    if (send(fd, "VFKT", 4, 0) != 4) {
+        fprintf(stderr, "[vz] net: handshake failed: %s\n", strerror(errno));
+        close(fd);
+        return -1;
+    }
+    return fd;
 }
 
 static VZVirtioSocketDevice *socket_device(VZVirtualMachine *vm) {
@@ -566,9 +611,32 @@ int vz_run_vm(const VzVmConfig *cfg) {
             return 1;
         }
 
-        VZVirtioNetworkDeviceConfiguration *netCfg = [[VZVirtioNetworkDeviceConfiguration alloc] init];
-        netCfg.attachment = [[VZNATNetworkDeviceAttachment alloc] init];
-        vmConfig.networkDevices = @[ netCfg ];
+        if (cfg->net_mode == 1) {
+            /* vmnet shared mode: creates bridge100, enables IP forwarding and
+             * pf NAT on the host. Can disturb host VPN/TUN clients. */
+            VZVirtioNetworkDeviceConfiguration *netCfg = [[VZVirtioNetworkDeviceConfiguration alloc] init];
+            netCfg.attachment = [[VZNATNetworkDeviceAttachment alloc] init];
+            vmConfig.networkDevices = @[ netCfg ];
+            fprintf(stderr, "[vz] net: vmnet NAT\n");
+        } else if (cfg->net_mode == 2) {
+            /* Userspace: guest frames go to gvproxy, which opens ordinary host
+             * sockets. No host interface, route, forwarding or pf change. */
+            if (!cfg->net_peer_sock || !cfg->net_local_sock) {
+                fprintf(stderr, "[vz] net: user mode needs peer/local socket paths\n");
+                return 1;
+            }
+            int nfd = connect_unixgram_peer(cfg->net_peer_sock, cfg->net_local_sock);
+            if (nfd < 0) return 1;
+            NSFileHandle *nh = [[NSFileHandle alloc] initWithFileDescriptor:nfd closeOnDealloc:YES];
+            VZVirtioNetworkDeviceConfiguration *netCfg = [[VZVirtioNetworkDeviceConfiguration alloc] init];
+            netCfg.attachment = [[VZFileHandleNetworkDeviceAttachment alloc] initWithFileHandle:nh];
+            netCfg.MACAddress = [[VZMACAddress alloc] initWithString:kUserNetMac];
+            vmConfig.networkDevices = @[ netCfg ];
+            fprintf(stderr, "[vz] net: userspace (gvproxy %s)\n", cfg->net_peer_sock);
+        } else {
+            vmConfig.networkDevices = @[];
+            fprintf(stderr, "[vz] net: none\n");
+        }
 
         NSMutableArray<VZStorageDeviceConfiguration *> *storageDevs = [NSMutableArray array];
         if (diskPath) {

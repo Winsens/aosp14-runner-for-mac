@@ -22,6 +22,9 @@ struct VzVmConfig {
     enable_audio: bool,
     headless: bool,
     serial_stdin: bool,
+    net_mode: u32,
+    net_peer_sock: *const c_char,
+    net_local_sock: *const c_char,
 }
 
 extern "C" {
@@ -48,6 +51,16 @@ pub struct VmLaunchOptions {
     pub enable_audio: bool,
     pub headless: bool,
     pub serial_stdin: bool,
+    pub net: NetBackend,
+}
+
+/// Guest network backend.
+pub enum NetBackend {
+    None,
+    /// vmnet shared mode (bridge100 + host IP forwarding + pf NAT).
+    VmnetNat,
+    /// Userspace stack over a vfkit-style unixgram peer (gvproxy).
+    User { peer_sock: PathBuf, local_sock: PathBuf },
 }
 
 pub fn is_supported() -> bool {
@@ -76,6 +89,16 @@ pub fn run_vm(opts: &VmLaunchOptions) -> Result<()> {
         None => None,
     };
 
+    let (net_mode, peer_c, local_c) = match &opts.net {
+        NetBackend::None => (0u32, None, None),
+        NetBackend::VmnetNat => (1, None, None),
+        NetBackend::User { peer_sock, local_sock } => (
+            2,
+            Some(CString::new(peer_sock.to_string_lossy().as_bytes())?),
+            Some(CString::new(local_sock.to_string_lossy().as_bytes())?),
+        ),
+    };
+
     let raw = VzVmConfig {
         kernel_path: kernel_c.as_ptr(),
         initrd_path: initrd_c.as_ptr(),
@@ -94,6 +117,9 @@ pub fn run_vm(opts: &VmLaunchOptions) -> Result<()> {
         enable_audio: opts.enable_audio,
         headless: opts.headless,
         serial_stdin: opts.serial_stdin,
+        net_mode,
+        net_peer_sock: peer_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+        net_local_sock: local_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
     };
 
     let rc = unsafe { vz_run_vm(&raw) };
